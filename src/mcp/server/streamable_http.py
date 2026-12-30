@@ -794,6 +794,15 @@ class StreamableHTTPServerTransport:
             await response(request.scope, request.receive, send)
             return
 
+        # Prime the standalone stream exactly as a POST stream is primed: the
+        # cursor must reach the client before any message can, otherwise a
+        # `close_standalone_sse_stream()` racing the first notification leaves
+        # the client with no event id to resume from and the stored messages are
+        # unreplayable. Minted before the stream is registered so this row is
+        # the first one the store records for `_GET_stream`.
+        protocol_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER, DEFAULT_NEGOTIATED_VERSION)
+        priming_event = await self._mint_priming_event(GET_STREAM_KEY, protocol_version)
+
         # Create SSE stream
         sse_stream_writer, sse_stream_reader = anyio.create_memory_object_stream[SSEEvent](0)
 
@@ -807,6 +816,8 @@ class StreamableHTTPServerTransport:
                 standalone_stream_reader = self._request_streams[GET_STREAM_KEY][1]
 
                 async with sse_stream_writer, standalone_stream_reader:
+                    if priming_event is not None:
+                        await sse_stream_writer.send(priming_event)
                     # Process messages from the standalone stream
                     async for event_message in standalone_stream_reader:
                         # For the standalone stream, we handle:

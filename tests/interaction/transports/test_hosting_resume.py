@@ -34,7 +34,7 @@ from mcp_types.version import LATEST_HANDSHAKE_VERSION
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.streamable_http import EventId, StreamId
+from mcp.server.streamable_http import GET_STREAM_KEY, EventId, StreamId
 from mcp.shared.message import ClientMessageMetadata
 from tests.interaction._connect import (
     BASE_URL,
@@ -151,6 +151,61 @@ async def test_the_priming_row_is_stored_before_any_handler_output_for_that_stre
         (stream_id, "JSONRPCNotification"),
         (stream_id, "JSONRPCResponse"),
     ]
+
+
+@requirement("hosting:resume:priming")
+async def test_a_fresh_get_stream_is_primed_so_an_early_close_leaves_a_resume_cursor() -> None:
+    """A fresh standalone GET stream is primed before a handler can close it empty.
+
+    Without the priming event the stream ends with nothing on the wire, so the client has no
+    Last-Event-ID to reconnect with; the notification the handler sends after the close is
+    stored under `_GET_stream` and can never be replayed. Priming the stream gives the client
+    the cursor it resumes from, and the replay then delivers the message sent during the gap.
+    """
+    store = SequencedEventStore()
+    mcp = MCPServer("primed-get")
+
+    @mcp.tool()
+    async def rotate(ctx: Context) -> str:
+        """Close the standalone stream before anything was sent on it, then notify."""
+        await ctx.close_standalone_sse_stream()
+        await ctx.session.send_resource_updated("file:///during-gap.txt")
+        return "rotated"
+
+    async with mounted_app(mcp, event_store=store, retry_interval=0) as (http, _):
+        session_id = await initialize_via_http(http)
+        with anyio.fail_after(5):
+            async with http.stream("GET", "/mcp", headers=base_headers(session_id=session_id)) as get:
+                assert get.status_code == 200
+                events = aiter(EventSource(get))
+                priming = await anext(events)
+                # The GET stream opens like a POST stream: id, empty data, retry hint.
+                assert (priming.event, priming.id, priming.data, priming.retry) == snapshot(("message", "3", "", 0))
+                await http.post(
+                    "/mcp",
+                    content=_tools_call(1, "rotate", {}),
+                    headers=base_headers(session_id=session_id),
+                )
+                # The close landed before any message was sent, so the client saw only the priming event.
+                assert [event async for event in events] == []
+
+            # The notification sent after the close is stored, but only the priming cursor makes
+            # it reachable: reconnect with that id and it is replayed.
+            assert any(
+                stream_id == GET_STREAM_KEY and isinstance(message, JSONRPCNotification)
+                for stream_id, message in store._events
+            ), "the notification sent after the close must be stored on the standalone stream"
+            resume_headers = base_headers(session_id=session_id) | {"last-event-id": priming.id}
+            async with http.stream("GET", "/mcp", headers=resume_headers) as replay:
+                assert replay.status_code == 200
+                replayed = await _read_events(replay, 1)
+
+    assert replayed[0].id == "5"
+    decoded = parse_sse_messages(replayed)
+    assert [type(message).__name__ for message in decoded] == ["JSONRPCNotification"]
+    assert isinstance(decoded[0], JSONRPCNotification)
+    assert decoded[0].params is not None
+    assert decoded[0].params["uri"] == "file:///during-gap.txt"
 
 
 @requirement("hosting:resume:replay")
@@ -429,7 +484,9 @@ async def test_a_captured_resumption_token_replays_missed_messages_on_a_new_conn
                 tg.start_soon(first.send_request, call, CallToolResult, None, capture)
                 await first_seen.wait()
                 await token_seen.wait()
-                assert captured == snapshot(["3", "4"])
+                # Row 3 is the standalone GET stream's own priming event; the call's POST stream
+                # starts at row 4.
+                assert captured == snapshot(["4", "5"])
                 assert received == snapshot(["first"])
                 # The session id is only observable via the manager (the client transport does not expose it).
                 (session_id,) = manager._server_instances
@@ -439,8 +496,9 @@ async def test_a_captured_resumption_token_replays_missed_messages_on_a_new_conn
 
         with anyio.fail_after(5):  # pragma: no branch
             release.set()  # pragma: lax no cover  — python/cpython#106749: 3.11 drops this line event
-            # init priming + init response + call priming + "first" + "second" + result = 6 stored events.
-            await store.wait_until_stored(6)
+            # init priming + init response + standalone GET priming + call priming + "first"
+            # + "second" + result = 7 stored events.
+            await store.wait_until_stored(7)
             async with (  # pragma: no branch
                 streamable_http_client(f"{BASE_URL}/mcp", http_client=http) as (r2, w2),
                 ClientSession(r2, w2, logging_callback=collect) as second,
